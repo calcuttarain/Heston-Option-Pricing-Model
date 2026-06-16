@@ -18,11 +18,12 @@ top_n_holdings = spy.funds_data.top_holdings.head(n)
 
 tickers = top_n_holdings.index.tolist()
 # tickers = ['KO', 'PG', 'JNJ', 'PEP', 'WMT']
+# tickers = ['TLT']#, 'XLV', 'NVDA'] 
 # n = len(tickers)
 print(f"-> selected Companies: {tickers}\n")
 
 # extract two years, one for calibration, the other for comparison
-asset_data = yf.download(tickers, period="2y", progress = False)["Close"]
+asset_data = yf.download(tickers, period="2y", progress = False)["Close"].ffill().dropna()
 returns = np.log(asset_data / asset_data.shift(1)).dropna()
 
 # extract the risk-free rate
@@ -73,10 +74,18 @@ for ticker in tickers:
     kappa_calc = -b / dt
     params['kappa'][ticker] = max(kappa_calc, 0.01) 
     
-    reziduuri = Y - (a + b * X)
-    params['sigma'][ticker] = reziduuri.std() / np.sqrt(params['theta'][ticker] * dt)
+    residuals = Y - (a + b * X)
+    params['sigma'][ticker] = (residuals.std() / np.sqrt(params['theta'][ticker] * dt)) #* 1.2 
 
+# change kappa and theta to risk-neutral measure Q
 df_params = pd.DataFrame(params)
+lambda_vrp = -1.0 
+
+df_params['kappa_Q'] = df_params['kappa'] + lambda_vrp
+df_params['kappa_Q'] = df_params['kappa_Q'].clip(lower=0.01) 
+
+df_params['theta_Q'] = (df_params['kappa'] * df_params['theta']) / df_params['kappa_Q']
+
 print("\n-> calibrated Heston model parameters:")
 print(df_params)
 
@@ -91,7 +100,7 @@ w = np.ones(n)
 
 basket_initial_value = np.dot(w, S0_y2)
 
-K = basket_initial_value * 1.5 # option price
+K = basket_initial_value * 1 # option price
 T = 1.0 # maturity time 
 M = len(asset_data_y2) # steps 
 
@@ -103,6 +112,7 @@ print(f"number of steps: {M} (days)")
 
 
 ################################# Sigma Correlation Matrix ##################################
+
 Sigma = np.zeros((2*n, 2*n))
 
 # price-price block
@@ -136,18 +146,18 @@ print(f"-> selected device: {device}")
 
 N_sim = 10000
 dt = T / M
+sqrt_dt = np.sqrt(dt)
 
 # move variables on gpu
 V0_vec = torch.tensor(df_params['V0'].values, dtype=torch.float32, device=device)
-theta_vec = torch.tensor(df_params['theta'].values, dtype=torch.float32, device=device)
-kappa_vec = torch.tensor(df_params['kappa'].values, dtype=torch.float32, device=device)
+theta_vec = torch.tensor(df_params['theta_Q'].values, dtype=torch.float32, device=device)
+kappa_vec = torch.tensor(df_params['kappa_Q'].values, dtype=torch.float32, device=device)
 sigma_vec = torch.tensor(df_params['sigma'].values, dtype=torch.float32, device=device)
 S_start_vec = torch.tensor(S0_y2.values, dtype=torch.float32, device=device)
 L_tensor = torch.tensor(L, dtype=torch.float32, device=device)
 x = torch.log(S_start_vec).repeat(N_sim, 1)
 v = V0_vec.repeat(N_sim, 1)
 
-sqrt_dt = np.sqrt(dt)
 
 # save trajectories for plots
 N_plot = min(N_sim, 10000) 
@@ -200,15 +210,10 @@ premium_future_value = call_price * np.exp(r * T)
 
 seller_pnl = premium_future_value - payoff_real
 
-print(f"\n================ UNHEDGED SELLER ANALYSIS ================")
-print(f"Premium collected at t=0:                 {call_price:.2f} USD")
-print(f"Value of that premium at t=T (with r):    {premium_future_value:.2f} USD")
-print(f"Real Payoff forced to pay at t=T:         {payoff_real:.2f} USD")
-print(f"----------------------------------------------------------")
 if seller_pnl < 0:
-    print(f"-> NET SELLER LOSS AT MATURITY:           {abs(seller_pnl):.2f} USD")
+    print(f"-> net seller loss at maturity: {abs(seller_pnl):.2f} USD")
 else:
-    print(f"-> NET SELLER PROFIT AT MATURITY:         {seller_pnl:.2f} USD")
+    print(f"-> net sellet profit at maturity: {seller_pnl:.2f} USD")
 print(f"==========================================================")
 
 
@@ -218,10 +223,4 @@ trajectories_np = trajectories.cpu().numpy()
 
 basket_real_trajectory = np.dot(asset_data_y2.values, w)
 
-np.savez("results.npz", 
-         simulations=basket_T_np, 
-         K=K, 
-         real_value=basket_T_real, 
-         call_price=call_price,
-         simulated_trajectories=trajectories_np,
-         real_trajectory=basket_real_trajectory)
+np.savez("results.npz", simulations = basket_T_np, K = K, real_value = basket_T_real, call_price = call_price, simulated_trajectories = trajectories_np, real_trajectory = basket_real_trajectory)
